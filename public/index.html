@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>M-Pesa STK Push Bot</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
+    label { display: block; font-size: 0.875rem; margin-top: 0.75rem; color: #cbd5e1; }
+    input, textarea { width: 100%; box-sizing: border-box; margin-top: 0.3rem; padding: 0.6rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    textarea { min-height: 130px; font-family: ui-monospace, monospace; }
+    .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; }
+    button { margin-top: 1rem; padding: 0.7rem 1.2rem; border: 0; border-radius: 6px; background: #16a34a; color: white; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .stats { display: flex; gap: 1.25rem; flex-wrap: wrap; font-size: 0.95rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.875rem; }
+    th, td { border-bottom: 1px solid #334155; padding: 0.5rem; text-align: left; }
+    .ok { color: #4ade80; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>M-Pesa STK Push Bot</h2>
+    <p style="color:#94a3b8;margin:0">Rate limit: 1 request / 4s · Rotates PAYLIX_API_KEY_N every 5 requests · Watch Render Logs for full trace.</p>
+
+    <form id="botForm">
+      <label>Phone Numbers (one per line, or comma-separated)</label>
+      <textarea id="phonesRaw" placeholder="0712345678&#10;254722000000&#10;0112345678" required></textarea>
+
+      <div class="row">
+        <div>
+          <label>Amount (KES)</label>
+          <input id="amount" type="number" min="1" step="1" value="1500" required />
+        </div>
+        <div>
+          <label>Channel ID</label>
+          <input id="channelId" type="number" min="1" step="1" value="1" required />
+        </div>
+        <div>
+          <label>Reference Prefix</label>
+          <input id="referencePrefix" type="text" value="ORD" />
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Customer Name</label>
+          <input id="customerName" type="text" value="Customer" />
+        </div>
+        <div>
+          <label>Description</label>
+          <input id="description" type="text" value="STK Push Batch" />
+        </div>
+        <div>
+          <label>Callback URL (HTTPS, optional)</label>
+          <input id="callbackUrl" type="url" placeholder="https://example.com/paylix/callback" />
+        </div>
+      </div>
+
+      <button id="startBtn" type="submit">Start STK Batch</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h3>Live Progress</h3>
+    <div class="stats" id="stats">Status: idle</div>
+    <table>
+      <thead>
+        <tr><th>#</th><th>Phone</th><th>Key Env</th><th>Status</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="resultsBody"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const form = document.getElementById("botForm");
+    const startBtn = document.getElementById("startBtn");
+    const statsEl = document.getElementById("stats");
+    const bodyEl = document.getElementById("resultsBody");
+    let pollTimer = null;
+
+    async function refreshStatus() {
+      const res = await fetch("/api/status");
+      const job = await res.json();
+
+      statsEl.innerHTML = `
+        <span>Status: <strong>${job.status}</strong></span>
+        <span>Progress: <strong>${job.processed}/${job.total}</strong></span>
+        <span class="ok">Sent: <strong>${job.succeeded}</strong></span>
+        <span class="err">Failed: <strong>${job.failed}</strong></span>
+        <span>Active Key: <strong>${job.keyEnvName || "none"} (#${job.keyIndex || 0}/${job.totalKeys || 0})</strong></span>
+      `;
+
+      bodyEl.innerHTML = (job.results || []).slice().reverse().map(r => `
+        <tr>
+          <td>${r.index}</td>
+          <td>${r.phone}</td>
+          <td>${r.keyUsed}</td>
+          <td class="${r.status === "sent" ? "ok" : "err"}">${r.status}</td>
+          <td>${r.transactionId ? `tx: ${r.transactionId}` : (r.error || "")}</td>
+        </tr>
+      `).join("");
+
+      startBtn.disabled = job.status === "running";
+      if (job.status !== "running" && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      startBtn.disabled = true;
+
+      const payload = {
+        phonesRaw: document.getElementById("phonesRaw").value,
+        amount: Number(document.getElementById("amount").value),
+        channelId: Number(document.getElementById("channelId").value),
+        referencePrefix: document.getElementById("referencePrefix").value.trim() || "ORD",
+        customerName: document.getElementById("customerName").value.trim() || "Customer",
+        description: document.getElementById("description").value.trim() || "STK Push Batch",
+        callbackUrl: document.getElementById("callbackUrl").value.trim(),
+      };
+
+      const res = await fetch("/api/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || "Failed to start batch");
+        startBtn.disabled = false;
+        return;
+      }
+
+      refreshStatus();
+      if (!pollTimer) pollTimer = setInterval(refreshStatus, 1500);
+    });
+
+    refreshStatus();
+  </script>
+</body>
+</html>

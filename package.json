@@ -1,0 +1,11 @@
+{
+  "name": "paylix-stk-bot",
+  "version": "1.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

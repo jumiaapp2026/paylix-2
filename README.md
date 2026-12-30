@@ -1,1 +1,1 @@
-# paylix-2
+# paylix
