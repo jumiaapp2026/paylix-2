@@ -1,304 +1,208 @@
-import crypto from "node:crypto";
-import express from "express";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+const express = require('express');
+const path = require('path');
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-app.use(express.json({ limit: "1mb" }));
-app.use(express.static(path.join(__dirname, "public")));
-
 const PORT = process.env.PORT || 3000;
-const STK_URL = "https://api.paylix.co.ke/v1/mpesa/stk-initiate";
-const REQUEST_INTERVAL_MS = 4000; // 1 request every 4 seconds
-const ROTATE_EVERY_N_REQUESTS = 5;
 
-function loadApiKeys() {
-  const numberedEntries = Object.entries(process.env)
-    .map(([name, value]) => {
-      const match = /^PAYLIX_API_KEY_(\d+)$/.exec(name);
-      if (!match) return null;
-      const trimmed = String(value ?? "").trim();
-      if (!trimmed) return null;
-      return { num: Number(match[1]), name, key: trimmed };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.num - b.num);
+const PAYLIX_BASE_URL = (process.env.PAYLIX_BASE_URL || 'https://partners.paylix.co.ke/api/mpesa/v1').replace(/\/+$/, '');
+const PAYLIX_API_KEY = process.env.PAYLIX_API_KEY || '';
+const DEFAULT_CHANNEL_ID = Number(process.env.PAYLIX_CHANNEL_ID || 1);
+const DEFAULT_CALLBACK_URL = process.env.CALLBACK_URL || 'https://example.com/paylix';
+const RATE_LIMIT_MS = 3000;
 
-  if (numberedEntries.length > 0) {
-    return numberedEntries.map((entry) => ({ name: entry.name, key: entry.key }));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Active SSE clients for live UI updates
+const clients = new Set();
+
+function broadcast(event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of clients) {
+    res.write(payload);
   }
-
-  const rawList = process.env.PAYLIX_API_KEYS || process.env.PAYLIX_API_KEY || "";
-  const keys = rawList
-    .split(",")
-    .map((k) => k.trim())
-    .filter(Boolean);
-
-  if (keys.length === 0) {
-    throw new Error(
-      "No API keys found. Set PAYLIX_API_KEY_1, PAYLIX_API_KEY_2, ... in Render Environment."
-    );
-  }
-
-  return keys.map((key, idx) => ({ name: `PAYLIX_API_KEY_FALLBACK_${idx + 1}`, key }));
 }
 
-function maskKey(key) {
-  if (!key) return "none";
-  if (key.length <= 8) return "***";
-  return `${key.slice(0, 4)}...${key.slice(-4)}`;
+function log(level, message, meta = null) {
+  const ts = new Date().toISOString();
+  if (meta) {
+    console[level](`[${ts}] ${message}`, typeof meta === 'string' ? meta : JSON.stringify(meta));
+  } else {
+    console[level](`[${ts}] ${message}`);
+  }
 }
 
-function normalizePhone(phone) {
-  const digits = String(phone ?? "").replace(/\D/g, "");
-  if (digits.startsWith("254") && digits.length === 12) return digits;
-  if (digits.startsWith("0") && digits.length === 10) return `254${digits.slice(1)}`;
-  if ((digits.startsWith("7") || digits.startsWith("1")) && digits.length === 9) {
-    return `254${digits}`;
-  }
-  throw new Error(`Invalid phone number: ${phone}`);
+function normalizePhone(raw) {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('254') && digits.length === 12) return '0' + digits.slice(3);
+  if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) return '0' + digits;
+  return digits;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-let currentJob = {
-  jobId: null,
-  status: "idle", // idle | running | completed | failed
-  total: 0,
-  processed: 0,
-  succeeded: 0,
-  failed: 0,
-  requestsSentWithCurrentKey: 0,
-  keyIndex: 0,
-  keyEnvName: "none",
-  totalKeys: 0,
-  startedAt: null,
-  finishedAt: null,
-  results: [],
-  error: null,
-};
+// In-memory queue state
+let queue = [];
+let running = false;
+let stopRequested = false;
 
-let globalRequestCounter = 0;
-let activeKeyIndex = 0;
+async function processQueue() {
+  if (running) return;
+  running = true;
+  stopRequested = false;
+  log('log', `QUEUE START | total=${queue.length} | rateLimit=${RATE_LIMIT_MS}ms`);
+  broadcast('status', { running: true, remaining: queue.length });
 
-function getKeyForNextRequest(keys) {
-  if (activeKeyIndex >= keys.length) {
-    activeKeyIndex = 0;
-  }
-  if (globalRequestCounter > 0 && globalRequestCounter % ROTATE_EVERY_N_REQUESTS === 0) {
-    const prevIndex = activeKeyIndex;
-    activeKeyIndex = (activeKeyIndex + 1) % keys.length;
-    console.log(
-      `[KEY_ROTATE] Completed ${globalRequestCounter} requests -> switching ${keys[prevIndex].name} (${maskKey(keys[prevIndex].key)}) to ${keys[activeKeyIndex].name} (${maskKey(keys[activeKeyIndex].key)})`
-    );
-  }
-  return { entry: keys[activeKeyIndex], keyIndex: activeKeyIndex };
-}
+  let index = 0;
+  while (queue.length > 0 && !stopRequested) {
+    const job = queue.shift();
+    index += 1;
 
-async function sendStkPush({ apiKey, amount, phone, channelId, reference, customerName, description, callbackUrl }) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+    const url = `${PAYLIX_BASE_URL}/stk-initiate`;
+    const body = {
+      channel_id: job.channel_id,
+      amount: job.amount,
+      phone_number: job.phone,
+      external_reference: job.external_reference,
+      callback_url: job.callback_url,
+    };
 
-  try {
-    const res = await fetch(STK_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "Idempotency-Key": `${reference}-${crypto.randomUUID().slice(0, 8)}`,
-      },
-      body: JSON.stringify({
-        amount: Number(amount),
-        phone_number: phone,
-        channel_id: Number(channelId),
-        external_reference: reference,
-        customer_name: customerName || "Customer",
-        description: description || reference,
-        ...(callbackUrl ? { callback_url: callbackUrl } : {}),
-      }),
-      signal: controller.signal,
+    log('log', `OUTBOUND [${index}] -> ${job.phone} | amount=${job.amount} | ref=${job.external_reference}`, body);
+    broadcast('progress', {
+      state: 'sending',
+      phone: job.phone,
+      amount: job.amount,
+      ref: job.external_reference,
+      remaining: queue.length,
     });
 
-    const text = await res.text();
-    let json = null;
     try {
-      json = text ? JSON.parse(text) : null;
-    } catch {
-      throw new Error(`Non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${PAYLIX_API_KEY}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': job.idempotency_key,
+        },
+        body: JSON.stringify(body),
+      });
+
+      const rawText = await response.text();
+      if (response.ok) {
+        log('log', `SUCCESS [${response.status}] <- ${job.phone} | ref=${job.external_reference}`, rawText);
+        broadcast('progress', {
+          state: 'success',
+          status: response.status,
+          phone: job.phone,
+          ref: job.external_reference,
+          message: rawText,
+          remaining: queue.length,
+        });
+      } else {
+        log('error', `FAILED [${response.status}] <- ${job.phone} | ref=${job.external_reference}`, rawText);
+        broadcast('progress', {
+          state: 'error',
+          status: response.status,
+          phone: job.phone,
+          ref: job.external_reference,
+          message: rawText,
+          remaining: queue.length,
+        });
+      }
+    } catch (err) {
+      log('error', `NETWORK ERROR <- ${job.phone} | ref=${job.external_reference} | ${err.message}`);
+      broadcast('progress', {
+        state: 'error',
+        status: 0,
+        phone: job.phone,
+        ref: job.external_reference,
+        message: err.message,
+        remaining: queue.length,
+      });
     }
 
-    if (!res.ok || json?.success === false) {
-      const msg = json?.message || `HTTP ${res.status}`;
-      const err = new Error(msg);
-      err.status = res.status;
-      err.code = json?.error_code || json?.code;
-      throw err;
+    if (queue.length > 0 && !stopRequested) {
+      log('log', `RATE LIMIT WAIT | sleeping ${RATE_LIMIT_MS}ms before next request (${queue.length} left)`);
+      await sleep(RATE_LIMIT_MS);
     }
-
-    return json?.data ?? json;
-  } finally {
-    clearTimeout(timeout);
   }
+
+  running = false;
+  log('log', `QUEUE FINISHED | stopped=${stopRequested} | remaining=${queue.length}`);
+  broadcast('status', { running: false, remaining: queue.length, stopped: stopRequested });
 }
 
-app.get("/api/status", (_req, res) => {
-  res.json(currentJob);
+// Health check for UptimeRobot / Render
+app.get('/health', (_req, res) => {
+  res.status(200).json({ ok: true, running, queued: queue.length });
 });
 
-app.post("/api/run", async (req, res) => {
-  if (currentJob.status === "running") {
-    return res.status(409).json({ error: "A batch is already running. Wait for it to finish." });
+// Live SSE stream for browser UI
+app.get('/api/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  res.write(`event: status\ndata: ${JSON.stringify({ running, remaining: queue.length })}\n\n`);
+  clients.add(res);
+  req.on('close', () => clients.delete(res));
+});
+
+// Enqueue numbers
+app.post('/api/send-batch', (req, res) => {
+  if (!PAYLIX_API_KEY) {
+    log('error', 'CONFIG ERROR | PAYLIX_API_KEY environment variable is missing');
+    return res.status(500).json({ error: 'PAYLIX_API_KEY is not configured on the server.' });
   }
 
-  let keys;
-  try {
-    keys = loadApiKeys();
-  } catch (err) {
-    console.error(`[CONFIG_ERROR] ${err.message}`);
-    return res.status(500).json({ error: err.message });
+  const { numbers = '', amount, channel_id, callback_url } = req.body || {};
+  const parsedAmount = Number(amount);
+
+  if (!Number.isInteger(parsedAmount) || parsedAmount < 1 || parsedAmount > 250000) {
+    return res.status(400).json({ error: 'Amount must be a whole KES integer between 1 and 250000.' });
   }
 
-  const {
-    phonesRaw,
-    amount,
-    channelId,
-    referencePrefix = "BOT",
-    customerName = "Customer",
-    description = "STK Push Bot",
-    callbackUrl = "",
-  } = req.body || {};
+  const rawList = Array.isArray(numbers) ? numbers : String(numbers).split(/[\s,;]+/);
+  const cleaned = rawList.map(normalizePhone).filter((n) => /^0(7|1)\d{8}$/.test(n));
 
-  const rawPhones = String(phonesRaw || "")
-    .split(/[\n,;]+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  if (rawPhones.length === 0) {
-    return res.status(400).json({ error: "Provide at least one phone number." });
-  }
-  if (!Number.isInteger(Number(amount)) || Number(amount) < 1) {
-    return res.status(400).json({ error: "Amount must be a whole number >= 1." });
-  }
-  if (!Number.isInteger(Number(channelId)) || Number(channelId) < 1) {
-    return res.status(400).json({ error: "Valid channel_id is required." });
+  if (cleaned.length === 0) {
+    return res.status(400).json({ error: 'No valid Kenyan phone numbers found (use 07..., 01..., or 254...).' });
   }
 
-  const jobId = crypto.randomUUID().slice(0, 8);
-  const initialIndex = activeKeyIndex % keys.length;
+  const batchStamp = Date.now();
+  const newJobs = cleaned.map((phone, i) => ({
+    phone,
+    amount: parsedAmount,
+    channel_id: Number(channel_id || DEFAULT_CHANNEL_ID),
+    callback_url: callback_url || DEFAULT_CALLBACK_URL,
+    external_reference: `INV-${batchStamp}-${i + 1}`,
+    idempotency_key: `order-${batchStamp}-${i + 1}`,
+  }));
 
-  currentJob = {
-    jobId,
-    status: "running",
-    total: rawPhones.length,
-    processed: 0,
-    succeeded: 0,
-    failed: 0,
-    requestsSentWithCurrentKey: globalRequestCounter % ROTATE_EVERY_N_REQUESTS,
-    keyIndex: initialIndex + 1,
-    keyEnvName: keys[initialIndex].name,
-    totalKeys: keys.length,
-    startedAt: new Date().toISOString(),
-    finishedAt: null,
-    results: [],
-    error: null,
-  };
+  queue.push(...newJobs);
+  log('log', `ENQUEUED ${newJobs.length} numbers | amount=${parsedAmount} | totalQueued=${queue.length}`);
 
-  console.log(
-    `[JOB_START] id=${jobId} total=${rawPhones.length} amount=${amount} channel=${channelId} keys=[${keys.map((k) => k.name).join(",")}] intervalMs=${REQUEST_INTERVAL_MS}`
-  );
+  processQueue();
+  return res.status(202).json({ queued: newJobs.length, totalQueued: queue.length });
+});
 
-  res.status(202).json({ jobId, status: "running", total: rawPhones.length });
+// Stop active queue
+app.post('/api/stop', (_req, res) => {
+  stopRequested = true;
+  const cleared = queue.length;
+  queue = [];
+  log('log', `QUEUE STOPPED BY USER | cleared=${cleared}`);
+  broadcast('status', { running: false, remaining: 0, stopped: true });
+  res.json({ stopped: true, cleared });
+});
 
-  (async () => {
-    for (let i = 0; i < rawPhones.length; i++) {
-      const rawPhone = rawPhones[i];
-      const index = i + 1;
-      const reference = `${referencePrefix}-${jobId}-${index}`;
-
-      if (i > 0) {
-        console.log(`[RATE_LIMIT] Waiting ${REQUEST_INTERVAL_MS}ms before request ${index}/${rawPhones.length}...`);
-        await sleep(REQUEST_INTERVAL_MS);
-      }
-
-      const { entry, keyIndex } = getKeyForNextRequest(keys);
-      currentJob.keyIndex = keyIndex + 1;
-      currentJob.keyEnvName = entry.name;
-
-      let normalizedPhone;
-      try {
-        normalizedPhone = normalizePhone(rawPhone);
-        const data = await sendStkPush({
-          apiKey: entry.key,
-          amount,
-          phone: normalizedPhone,
-          channelId,
-          reference,
-          customerName,
-          description,
-          callbackUrl,
-        });
-
-        globalRequestCounter += 1;
-        currentJob.processed += 1;
-        currentJob.succeeded += 1;
-        currentJob.requestsSentWithCurrentKey = globalRequestCounter % ROTATE_EVERY_N_REQUESTS;
-
-        const txId = data?.transaction_id || "n/a";
-        console.log(
-          `[STK_OK] job=${jobId} ${index}/${rawPhones.length} phone=${normalizedPhone} key=${entry.name}(${maskKey(entry.key)}) tx=${txId}`
-        );
-
-        currentJob.results.push({
-          index,
-          phone: normalizedPhone,
-          status: "sent",
-          keyUsed: entry.name,
-          transactionId: txId,
-          message: data?.message || "STK push sent",
-        });
-      } catch (err) {
-        globalRequestCounter += 1;
-        currentJob.processed += 1;
-        currentJob.failed += 1;
-        currentJob.requestsSentWithCurrentKey = globalRequestCounter % ROTATE_EVERY_N_REQUESTS;
-
-        const errMsg = err?.message || String(err);
-        console.error(
-          `[STK_ERR] job=${jobId} ${index}/${rawPhones.length} phone=${rawPhone} key=${entry.name}(${maskKey(entry.key)}) status=${err?.status || "ERR"} msg=${errMsg}`
-        );
-
-        currentJob.results.push({
-          index,
-          phone: rawPhone,
-          status: "failed",
-          keyUsed: entry.name,
-          error: errMsg,
-        });
-      }
-    }
-
-    currentJob.status = "completed";
-    currentJob.finishedAt = new Date().toISOString();
-    console.log(
-      `[JOB_DONE] id=${jobId} succeeded=${currentJob.succeeded} failed=${currentJob.failed} totalRequests=${globalRequestCounter}`
-    );
-  })().catch((err) => {
-    currentJob.status = "failed";
-    currentJob.error = err?.message || String(err);
-    currentJob.finishedAt = new Date().toISOString();
-    console.error(`[JOB_FATAL] id=${jobId} err=${currentJob.error}`);
-  });
+// Callback endpoint to log incoming Paylix webhooks in Render
+app.post('/paylix-callback', (req, res) => {
+  log('log', 'CALLBACK RECEIVED', req.body);
+  res.status(200).json({ received: true });
 });
 
 app.listen(PORT, () => {
-  let loadedNames = [];
-  try {
-    loadedNames = loadApiKeys().map((k) => k.name);
-  } catch {
-    loadedNames = [];
-  }
-  console.log(
-    `[BOOT] STK Push Bot listening on port ${PORT} | loadedKeys=${loadedNames.length} (${loadedNames.join(",") || "none"})`
-  );
+  log('log', `Paylix STK Bot listening on port ${PORT} | baseUrl=${PAYLIX_BASE_URL}`);
 });
