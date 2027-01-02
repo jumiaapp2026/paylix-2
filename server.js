@@ -13,16 +13,16 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const DEFAULT_CHANNEL_ID = Number(process.env.PAYLIX_CHANNEL_ID || 1);
 const DEFAULT_CALLBACK_URL = process.env.CALLBACK_URL || 'https://example.com/paylix';
 
-// 90 requests/min => ~667ms spacing between outbound STK requests
-const REQUESTS_PER_MINUTE = Math.max(1, Number(process.env.REQUESTS_PER_MINUTE || 90));
-const DEFAULT_RATE_LIMIT_MS = Math.ceil(60000 / REQUESTS_PER_MINUTE);
-const RATE_LIMIT_MS = Math.max(
-  0,
-  process.env.RATE_LIMIT_MS !== undefined
-    ? Number(process.env.RATE_LIMIT_MS)
-    : DEFAULT_RATE_LIMIT_MS
-);
+// Hard-enforced 90 requests per minute (667ms spacing + rolling 60s window guard)
+const TARGET_RPM = 90;
+const WINDOW_MS = 60000;
+const RATE_LIMIT_MS = Math.ceil(WINDOW_MS / TARGET_RPM); // 667ms
 const FETCH_TIMEOUT_MS = Number(process.env.FETCH_TIMEOUT_MS || 15000);
+
+// Retry policy for failed STK requests
+const MAX_RETRIES = Math.max(0, Number(process.env.MAX_RETRIES || 3));
+const RETRY_BASE_DELAY_MS = Math.max(250, Number(process.env.RETRY_BASE_DELAY_MS || 2000));
+const MAX_RETRY_DELAY_MS = Math.max(RETRY_BASE_DELAY_MS, Number(process.env.MAX_RETRY_DELAY_MS || 30000));
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
@@ -81,18 +81,135 @@ function requireAdmin(req, res, next) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// In-memory queue state
+function isRetryableStatus(status) {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
+function parseRetryAfterMs(retryAfterHeader) {
+  if (!retryAfterHeader) return null;
+  const seconds = Number(retryAfterHeader);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(MAX_RETRY_DELAY_MS, Math.ceil(seconds * 1000));
+  }
+  const dateMs = Date.parse(retryAfterHeader);
+  if (!Number.isNaN(dateMs)) {
+    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, dateMs - Date.now()));
+  }
+  return null;
+}
+
+function computeRetryDelayMs(attempt, retryAfterHeader) {
+  const headerDelay = parseRetryAfterMs(retryAfterHeader);
+  if (headerDelay !== null) return headerDelay;
+  const expDelay = RETRY_BASE_DELAY_MS * Math.pow(2, Math.max(0, attempt - 1));
+  const jitter = Math.floor(Math.random() * 400);
+  return Math.min(MAX_RETRY_DELAY_MS, expDelay + jitter);
+}
+
+// In-memory queue, dead-letter list, & rolling 60s request timestamps
 let queue = [];
+let failedJobs = [];
 let running = false;
 let stopRequested = false;
 let jobCounter = 0;
+const recentRequestTimestamps = [];
+
+async function waitForRateSlot() {
+  while (!stopRequested) {
+    const now = Date.now();
+    while (
+      recentRequestTimestamps.length > 0 &&
+      now - recentRequestTimestamps[0] >= WINDOW_MS
+    ) {
+      recentRequestTimestamps.shift();
+    }
+
+    if (recentRequestTimestamps.length < TARGET_RPM) {
+      const lastTs = recentRequestTimestamps[recentRequestTimestamps.length - 1] || 0;
+      const spacingWait = RATE_LIMIT_MS - (now - lastTs);
+      if (spacingWait <= 0) {
+        recentRequestTimestamps.push(Date.now());
+        return;
+      }
+      log('log', `RATE LIMIT WAIT | spacing ${spacingWait}ms (${queue.length} left)`);
+      await sleep(spacingWait);
+    } else {
+      const windowWait = WINDOW_MS - (now - recentRequestTimestamps[0]) + 5;
+      log('log', `RATE LIMIT WAIT | 60s window full (${TARGET_RPM}/min), sleeping ${windowWait}ms`);
+      await sleep(Math.max(5, windowWait));
+    }
+  }
+}
+
+async function scheduleRetry(job, status, message, retryAfterHeader) {
+  const nextAttempt = job.attempt + 1;
+  if (nextAttempt > MAX_RETRIES || !isRetryableStatus(status)) {
+    const deadJob = {
+      ...job,
+      status,
+      error: message,
+      failedAt: new Date().toISOString(),
+    };
+    failedJobs.push(deadJob);
+    log(
+      'error',
+      `FINAL ERROR [${status}] <- ${job.phone} | ref=${job.external_reference} | attempts=${job.attempt}/${MAX_RETRIES}`,
+      message
+    );
+    broadcast('progress', {
+      state: 'error',
+      status,
+      phone: job.phone,
+      ref: job.external_reference,
+      attempt: job.attempt,
+      maxRetries: MAX_RETRIES,
+      final: true,
+      message,
+      remaining: queue.length,
+    });
+    return;
+  }
+
+  const delayMs = computeRetryDelayMs(nextAttempt, retryAfterHeader);
+  const retryJob = {
+    ...job,
+    attempt: nextAttempt,
+    retryAt: Date.now() + delayMs,
+    lastError: message,
+  };
+
+  log(
+    'warn',
+    `RETRY SCHEDULED [${nextAttempt}/${MAX_RETRIES}] <- ${job.phone} | ref=${job.external_reference} | in ${delayMs}ms | status=${status}`
+  );
+  broadcast('progress', {
+    state: 'retrying',
+    status,
+    phone: job.phone,
+    ref: job.external_reference,
+    attempt: nextAttempt,
+    maxRetries: MAX_RETRIES,
+    retryAfterMs: delayMs,
+    message,
+    remaining: queue.length + 1,
+  });
+
+  // Wait before requeueing so the worker isn't tight-looping on a failing number
+  await sleep(delayMs);
+  if (!stopRequested) {
+    queue.push(retryJob);
+  }
+}
 
 async function processQueue() {
   if (running) return;
   running = true;
   stopRequested = false;
 
-  log('log', `QUEUE START | total=${queue.length} | rateLimit=${RATE_LIMIT_MS}ms (~${REQUESTS_PER_MINUTE}/min)`);
+  log(
+    'log',
+    `QUEUE START | total=${queue.length} | rateLimit=${RATE_LIMIT_MS}ms (${TARGET_RPM}/min) | maxRetries=${MAX_RETRIES}`
+  );
   broadcast('status', { running: true, remaining: queue.length, rateLimitMs: RATE_LIMIT_MS });
 
   try {
@@ -102,10 +219,15 @@ async function processQueue() {
         break;
       }
 
+      await waitForRateSlot();
+      if (stopRequested || queue.length === 0) {
+        queue = [];
+        break;
+      }
+
       const job = queue.shift();
       jobCounter += 1;
       const index = jobCounter;
-      const requestStart = Date.now();
 
       const url = `${PAYLIX_BASE_URL}/stk-initiate`;
       const body = {
@@ -116,12 +238,16 @@ async function processQueue() {
         callback_url: job.callback_url,
       };
 
-      log('log', `OUTBOUND [${index}] -> ${job.phone} | amount=${job.amount} | ref=${job.external_reference}`);
+      log(
+        'log',
+        `OUTBOUND [${index}] attempt=${job.attempt + 1}/${MAX_RETRIES + 1} -> ${job.phone} | amount=${job.amount} | ref=${job.external_reference}`
+      );
       broadcast('progress', {
         state: 'sending',
         phone: job.phone,
         amount: job.amount,
         ref: job.external_reference,
+        attempt: job.attempt,
         remaining: queue.length,
       });
 
@@ -145,48 +271,31 @@ async function processQueue() {
             status: response.status,
             phone: job.phone,
             ref: job.external_reference,
+            attempt: job.attempt,
             message: rawText,
             remaining: queue.length,
           });
         } else {
-          log('error', `FAILED [${response.status}] <- ${job.phone} | ref=${job.external_reference}`, rawText);
-          broadcast('progress', {
-            state: 'error',
-            status: response.status,
-            phone: job.phone,
-            ref: job.external_reference,
-            message: rawText,
-            remaining: queue.length,
-          });
+          const retryAfter = response.headers.get('retry-after');
+          await scheduleRetry(job, response.status, rawText, retryAfter);
         }
       } catch (err) {
         const message = err?.name === 'TimeoutError' ? 'Request timed out' : err.message;
         log('error', `NETWORK ERROR <- ${job.phone} | ref=${job.external_reference} | ${message}`);
-        broadcast('progress', {
-          state: 'error',
-          status: 0,
-          phone: job.phone,
-          ref: job.external_reference,
-          message,
-          remaining: queue.length,
-        });
-      }
-
-      if (queue.length > 0 && !stopRequested && RATE_LIMIT_MS > 0) {
-        const elapsed = Date.now() - requestStart;
-        const waitMs = Math.max(0, RATE_LIMIT_MS - elapsed);
-        if (waitMs > 0) {
-          log('log', `RATE LIMIT WAIT | sleeping ${waitMs}ms before next request (${queue.length} left)`);
-          await sleep(waitMs);
-        }
+        await scheduleRetry(job, 0, message, null);
       }
     }
   } finally {
     const stopped = stopRequested;
     running = false;
     stopRequested = false;
-    log('log', `QUEUE FINISHED | stopped=${stopped} | remaining=${queue.length}`);
-    broadcast('status', { running: false, remaining: queue.length, stopped });
+    log('log', `QUEUE FINISHED | stopped=${stopped} | remaining=${queue.length} | failed=${failedJobs.length}`);
+    broadcast('status', {
+      running: false,
+      remaining: queue.length,
+      failed: failedJobs.length,
+      stopped,
+    });
   }
 }
 
@@ -195,9 +304,15 @@ app.get('/health', (_req, res) => {
     ok: true,
     running,
     queued: queue.length,
+    failed: failedJobs.length,
     rateLimitMs: RATE_LIMIT_MS,
-    targetRpm: REQUESTS_PER_MINUTE,
+    targetRpm: TARGET_RPM,
+    maxRetries: MAX_RETRIES,
   });
+});
+
+app.get('/api/failed', requireAdmin, (_req, res) => {
+  res.json({ count: failedJobs.length, jobs: failedJobs });
 });
 
 app.get('/api/events', (req, res) => {
@@ -206,7 +321,12 @@ app.get('/api/events', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  writeSse(res, 'status', { running, remaining: queue.length, rateLimitMs: RATE_LIMIT_MS });
+  writeSse(res, 'status', {
+    running,
+    remaining: queue.length,
+    failed: failedJobs.length,
+    rateLimitMs: RATE_LIMIT_MS,
+  });
   clients.add(res);
 
   const keepAlive = setInterval(() => {
@@ -268,6 +388,7 @@ app.post('/api/send-batch', requireAdmin, (req, res) => {
     callback_url: parsedCallbackUrl,
     external_reference: `INV-${batchId}-${i + 1}`,
     idempotency_key: `order-${batchId}-${i + 1}`,
+    attempt: 0,
   }));
 
   stopRequested = false;
@@ -279,6 +400,7 @@ app.post('/api/send-batch', requireAdmin, (req, res) => {
     queued: newJobs.length,
     totalQueued: queue.length,
     rateLimitMs: RATE_LIMIT_MS,
+    maxRetries: MAX_RETRIES,
   });
 });
 
@@ -299,6 +421,6 @@ app.post('/paylix-callback', (req, res) => {
 app.listen(PORT, () => {
   log(
     'log',
-    `Paylix STK Bot listening on port ${PORT} | baseUrl=${PAYLIX_BASE_URL} | rateLimit=${RATE_LIMIT_MS}ms`
+    `Paylix STK Bot listening on port ${PORT} | baseUrl=${PAYLIX_BASE_URL} | rateLimit=${RATE_LIMIT_MS}ms (${TARGET_RPM}/min) | maxRetries=${MAX_RETRIES}`
   );
 });
